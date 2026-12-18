@@ -62,9 +62,9 @@ Then build the batches with `python scripts/make_batches.py`.
 Needs an AWS account and credentials configured with `aws configure` (or SSO). No keys go in the code.
 
 ```bash
-python scripts/deploy.py --region ap-south-1
-python scripts/demo.py all --region ap-south-1
-python scripts/teardown.py --region ap-south-1        # deletes everything, asks first
+python scripts/deploy.py --region ap-southeast-2
+python scripts/demo.py all --region ap-southeast-2
+python scripts/teardown.py --region ap-southeast-2        # deletes everything, asks first
 ```
 
 [docs/DEMO.md](docs/DEMO.md) is the step-by-step script for the panel.

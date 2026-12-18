@@ -1,6 +1,6 @@
 # Panel demo script
 
-Add `--region ap-south-1` to every command unless it is your default AWS region.
+Add `--region ap-southeast-2` to every command unless it is your default AWS region.
 
 ## Before the panel
 
