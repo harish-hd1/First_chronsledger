@@ -1,0 +1,14 @@
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+*.zip
+.env
+*.pem
+.aws/
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,12 @@
+[tool.pytest.ini_options]
+pythonpath = ["src", "scripts"]
+testpaths = ["tests"]
+filterwarnings = ["ignore:Tried to parse AWS:UserWarning"]
+
+[tool.ruff]
+line-length = 120
+src = ["src", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["B905", "B017"]

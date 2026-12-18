@@ -1,0 +1,714 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ChronosLedger lakehouse - S3 bronze/silver/gold, SQS with dead-letter queue,
+  Lambda processor, Glue catalog, Athena workgroup, least-privilege IAM.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: chronosledger
+    AllowedPattern: "[a-z][a-z0-9]{2,20}"
+  CodeBucket:
+    Type: String
+    Description: Bucket holding the Lambda package (created by bootstrap.yaml)
+  CodeKey:
+    Type: String
+    Description: Content-addressed key of the Lambda package
+  PandasLayerArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: Public SSM parameter holding the ARN of AWS's managed pandas/pyarrow layer (deploy.py finds it)
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional address to notify when a message is dead-lettered
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+  # ---------------------------------------------------------------- storage
+  LakeBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: IngestQueuePolicy # S3 checks it may publish when the notification is set
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ProjectName}-lake-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt IngestQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: bronze/
+      LifecycleConfiguration:
+        Rules:
+          - Id: bronze-archive-30d-expire-365d
+            Status: Enabled
+            Prefix: bronze/
+            Transitions:
+              - StorageClass: GLACIER
+                TransitionInDays: 30
+            ExpirationInDays: 365
+          - Id: quarantine-expire-90d
+            Status: Enabled
+            Prefix: quarantine/
+            ExpirationInDays: 90
+          - Id: athena-results-expire-7d
+            Status: Enabled
+            Prefix: athena-results/
+            ExpirationInDays: 7
+          - Id: old-versions-expire-7d
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  LakeBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LakeBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyPlainHttp
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt LakeBucket.Arn
+              - !Sub "${LakeBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ---------------------------------------------------------------- queue + DLQ
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ProjectName}-dlq"
+      MessageRetentionPeriod: 1209600 # 14 days to investigate
+      SqsManagedSseEnabled: true
+
+  IngestQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ProjectName}-ingest"
+      VisibilityTimeout: 360 # must exceed the writer lease (330 s) and the function timeout (300 s)
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  IngestQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref IngestQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OnlyOurBucketMayPublish
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt IngestQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-lake-${AWS::AccountId}-${AWS::Region}"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # ---------------------------------------------------------------- compute
+  WriterLockTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub "${ProjectName}-writer-lock"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: lock_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: lock_id
+          KeyType: HASH
+
+  ProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-processor"
+      RetentionInDays: 14
+
+  ProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: processor-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadBronzeOnly
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub "${LakeBucket.Arn}/bronze/*"
+              - Sid: MaintainSilverAndGold
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub "${LakeBucket.Arn}/silver/*"
+                  - !Sub "${LakeBucket.Arn}/gold/*"
+              - Sid: WriteQuarantine
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub "${LakeBucket.Arn}/quarantine/*"
+              - Sid: WriteAudit
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${LakeBucket.Arn}/audit/*"
+              - Sid: ListLake
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:ListBucketVersions
+                Resource: !GetAtt LakeBucket.Arn
+              - Sid: ConsumeIngestQueue
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt IngestQueue.Arn
+              - Sid: SendPoisonToDlq
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt DeadLetterQueue.Arn
+              - Sid: WriterLock
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource: !GetAtt WriterLockTable.Arn
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt ProcessorLogGroup.Arn
+
+  ProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-processor"
+      Description: Validates bronze files, upserts silver, rebuilds touched gold partitions
+      Runtime: python3.12
+      Handler: chronosledger.handler.lambda_handler
+      Architectures: [x86_64]
+      MemorySize: 2048
+      Timeout: 300
+      Role: !GetAtt ProcessorRole.Arn
+      Layers:
+        - !Ref PandasLayerArn
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      LoggingConfig:
+        LogGroup: !Ref ProcessorLogGroup
+      Environment:
+        Variables:
+          LAKE_BUCKET: !Ref LakeBucket
+          DLQ_URL: !Ref DeadLetterQueue
+          LOCK_TABLE: !Ref WriterLockTable
+
+  ProcessorTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt IngestQueue.Arn
+      FunctionName: !Ref ProcessorFunction
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 10
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+      ScalingConfig:
+        MaximumConcurrency: 2
+
+  # ---------------------------------------------------------------- catalog + query engine
+  LakeDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref ProjectName
+        Description: ChronosLedger silver, gold and quarantine tables
+
+  # Partition projection: Athena computes partition paths itself, so new months
+  # are queryable immediately with no crawler and no MSCK REPAIR.
+  SilverOrders:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref LakeDatabase
+      TableInput:
+        Name: orders
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.purchase_year.type: enum
+          projection.purchase_year.values: "0,2015,2016,2017,2018,2019,2020,2021,2022,2023,2024,2025,2026,2027,2028,2029,2030,2031,2032,2033,2034,2035"
+          projection.purchase_month.type: integer
+          projection.purchase_month.range: 0,12
+        PartitionKeys:
+          - {Name: purchase_year, Type: int}
+          - {Name: purchase_month, Type: int}
+        StorageDescriptor:
+          Location: !Sub "s3://${LakeBucket}/silver/orders/"
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: order_id, Type: string}
+            - {Name: customer_id, Type: string}
+            - {Name: order_status, Type: string}
+            - {Name: order_purchase_timestamp, Type: timestamp}
+            - {Name: order_approved_at, Type: timestamp}
+            - {Name: order_delivered_customer_date, Type: timestamp}
+            - {Name: order_estimated_delivery_date, Type: timestamp}
+            - {Name: batch_id, Type: string}
+            - {Name: source_key, Type: string}
+
+  SilverOrderItems:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref LakeDatabase
+      TableInput:
+        Name: order_items
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.purchase_year.type: enum
+          projection.purchase_year.values: "0,2015,2016,2017,2018,2019,2020,2021,2022,2023,2024,2025,2026,2027,2028,2029,2030,2031,2032,2033,2034,2035"
+          projection.purchase_month.type: integer
+          projection.purchase_month.range: 0,12
+        PartitionKeys:
+          - {Name: purchase_year, Type: int}
+          - {Name: purchase_month, Type: int}
+        StorageDescriptor:
+          Location: !Sub "s3://${LakeBucket}/silver/order_items/"
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: order_id, Type: string}
+            - {Name: order_item_id, Type: bigint}
+            - {Name: product_id, Type: string}
+            - {Name: seller_id, Type: string}
+            - {Name: price, Type: double}
+            - {Name: freight_value, Type: double}
+            - {Name: batch_id, Type: string}
+            - {Name: source_key, Type: string}
+
+  SilverOrderPayments:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref LakeDatabase
+      TableInput:
+        Name: order_payments
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.purchase_year.type: enum
+          projection.purchase_year.values: "0,2015,2016,2017,2018,2019,2020,2021,2022,2023,2024,2025,2026,2027,2028,2029,2030,2031,2032,2033,2034,2035"
+          projection.purchase_month.type: integer
+          projection.purchase_month.range: 0,12
+        PartitionKeys:
+          - {Name: purchase_year, Type: int}
+          - {Name: purchase_month, Type: int}
+        StorageDescriptor:
+          Location: !Sub "s3://${LakeBucket}/silver/order_payments/"
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: order_id, Type: string}
+            - {Name: payment_sequential, Type: bigint}
+            - {Name: payment_type, Type: string}
+            - {Name: payment_installments, Type: bigint}
+            - {Name: payment_value, Type: double}
+            - {Name: batch_id, Type: string}
+            - {Name: source_key, Type: string}
+
+  SilverCustomers:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref LakeDatabase
+      TableInput:
+        Name: customers
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.purchase_year.type: enum
+          projection.purchase_year.values: "0,2015,2016,2017,2018,2019,2020,2021,2022,2023,2024,2025,2026,2027,2028,2029,2030,2031,2032,2033,2034,2035"
+          projection.purchase_month.type: integer
+          projection.purchase_month.range: 0,12
+        PartitionKeys:
+          - {Name: purchase_year, Type: int}
+          - {Name: purchase_month, Type: int}
+        StorageDescriptor:
+          Location: !Sub "s3://${LakeBucket}/silver/customers/"
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: customer_id, Type: string}
+            - {Name: customer_unique_id, Type: string}
+            - {Name: customer_city, Type: string}
+            - {Name: customer_state, Type: string}
+            - {Name: batch_id, Type: string}
+            - {Name: source_key, Type: string}
+
+  GoldFact:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref LakeDatabase
+      TableInput:
+        Name: fact_order_reconciliation
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.purchase_year.type: enum
+          projection.purchase_year.values: "0,2015,2016,2017,2018,2019,2020,2021,2022,2023,2024,2025,2026,2027,2028,2029,2030,2031,2032,2033,2034,2035"
+          projection.purchase_month.type: integer
+          projection.purchase_month.range: 0,12
+        PartitionKeys:
+          - {Name: purchase_year, Type: int}
+          - {Name: purchase_month, Type: int}
+        StorageDescriptor:
+          Location: !Sub "s3://${LakeBucket}/gold/fact_order_reconciliation/"
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: order_id, Type: string}
+            - {Name: customer_id, Type: string}
+            - {Name: customer_unique_id, Type: string}
+            - {Name: customer_city, Type: string}
+            - {Name: customer_state, Type: string}
+            - {Name: order_status, Type: string}
+            - {Name: order_purchase_timestamp, Type: timestamp}
+            - {Name: order_approved_at, Type: timestamp}
+            - {Name: order_delivered_customer_date, Type: timestamp}
+            - {Name: order_estimated_delivery_date, Type: timestamp}
+            - {Name: item_count, Type: bigint}
+            - {Name: payment_count, Type: bigint}
+            - {Name: expected_total, Type: double}
+            - {Name: paid_total, Type: double}
+            - {Name: amount_difference, Type: double}
+            - {Name: reconciliation_status, Type: string}
+            - {Name: is_late_delivery, Type: boolean}
+            - {Name: delivery_delay_days, Type: double}
+
+  GoldAgg:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref LakeDatabase
+      TableInput:
+        Name: agg_state_monthly_kpis
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.purchase_year.type: enum
+          projection.purchase_year.values: "0,2015,2016,2017,2018,2019,2020,2021,2022,2023,2024,2025,2026,2027,2028,2029,2030,2031,2032,2033,2034,2035"
+          projection.purchase_month.type: integer
+          projection.purchase_month.range: 0,12
+        PartitionKeys:
+          - {Name: purchase_year, Type: int}
+          - {Name: purchase_month, Type: int}
+        StorageDescriptor:
+          Location: !Sub "s3://${LakeBucket}/gold/agg_state_monthly_kpis/"
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: customer_state, Type: string}
+            - {Name: total_orders, Type: bigint}
+            - {Name: total_expected, Type: double}
+            - {Name: total_paid, Type: double}
+            - {Name: unique_customers, Type: bigint}
+            - {Name: mismatch_rate_pct, Type: double}
+            - {Name: late_delivery_rate_pct, Type: double}
+
+  QuarantineTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref LakeDatabase
+      TableInput:
+        Name: quarantine
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.table_name.type: enum
+          projection.table_name.values: orders,order_items,order_payments,customers
+          projection.batch_id.type: integer
+          projection.batch_id.range: 1,200
+          projection.batch_id.digits: "4"
+        PartitionKeys:
+          - {Name: table_name, Type: string}
+          - {Name: batch_id, Type: string}
+        StorageDescriptor:
+          Location: !Sub "s3://${LakeBucket}/quarantine/"
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - {Name: source_key, Type: string}
+            - {Name: source_row_number, Type: bigint}
+            - {Name: error_reason, Type: string}
+            - {Name: raw_record, Type: string}
+
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Ref ProjectName
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        BytesScannedCutoffPerQuery: 1073741824 # 1 GiB cost guard-rail
+        EngineVersion:
+          SelectedEngineVersion: Athena engine version 3
+        ResultConfiguration:
+          OutputLocation: !Sub "s3://${LakeBucket}/athena-results/"
+          EncryptionConfiguration:
+            EncryptionOption: SSE_S3
+
+  QueryStatusCounts:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 01 Reconciliation status counts
+      Database: !Ref LakeDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: |
+        -- Reconciliation status of every order. Run after batch 1 and again after batch 2.
+        SELECT reconciliation_status,
+               COUNT(*)                        AS orders,
+               ROUND(SUM(expected_total), 2)   AS expected_total,
+               ROUND(SUM(paid_total), 2)       AS paid_total
+        FROM fact_order_reconciliation
+        GROUP BY reconciliation_status
+        ORDER BY reconciliation_status
+
+  QueryQuarantine:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 03 Quarantine summary
+      Database: !Ref LakeDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: |
+        -- Rejected rows by batch, table and reason.
+        SELECT batch_id, table_name, error_reason, COUNT(*) AS rejected_rows
+        FROM quarantine
+        GROUP BY batch_id, table_name, error_reason
+        ORDER BY batch_id, table_name, error_reason
+
+  QueryPaymentMethods:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 04 Payment method breakdown
+      Database: !Ref LakeDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: |
+        -- Payment-method breakdown, straight from silver.
+        SELECT payment_type,
+               COUNT(*)                       AS transactions,
+               ROUND(SUM(payment_value), 2)   AS total_payment_value
+        FROM order_payments
+        GROUP BY payment_type
+        ORDER BY total_payment_value DESC
+
+  QueryFullScan:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 06 Full scan
+      Database: !Ref LakeDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: |
+        -- Partition pruning, part 1: every month.
+        SELECT reconciliation_status, COUNT(*) AS orders, ROUND(SUM(paid_total), 2) AS paid_total
+        FROM fact_order_reconciliation
+        GROUP BY reconciliation_status
+        ORDER BY reconciliation_status
+
+  QueryPrunedScan:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Name: 07 Single month (pruned)
+      Database: !Ref LakeDatabase
+      WorkGroup: !Ref AthenaWorkGroup
+      QueryString: |
+        -- Partition pruning, part 2: the same query for one month. Compare bytes scanned.
+        SELECT reconciliation_status, COUNT(*) AS orders, ROUND(SUM(paid_total), 2) AS paid_total
+        FROM fact_order_reconciliation
+        WHERE purchase_year = 2017 AND purchase_month = 11
+        GROUP BY reconciliation_status
+        ORDER BY reconciliation_status
+
+  # ---------------------------------------------------------------- human access
+  UploaderPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Upstream services - may only drop files into bronze/
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub "${LakeBucket.Arn}/bronze/*"
+
+  AnalystPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Analysts - read silver, gold and quarantine through this Athena workgroup only
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource:
+              - !Sub "${LakeBucket.Arn}/silver/*"
+              - !Sub "${LakeBucket.Arn}/gold/*"
+              - !Sub "${LakeBucket.Arn}/quarantine/*"
+          - Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:AbortMultipartUpload
+              - s3:ListMultipartUploadParts
+            Resource: !Sub "${LakeBucket.Arn}/athena-results/*"
+          - Effect: Allow
+            Action:
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource: !GetAtt LakeBucket.Arn
+          - Effect: Allow
+            Action:
+              - athena:StartQueryExecution
+              - athena:StopQueryExecution
+              - athena:GetQueryExecution
+              - athena:GetQueryResults
+              - athena:GetWorkGroup
+              - athena:GetNamedQuery
+              - athena:ListNamedQueries
+            Resource: !Sub "arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${AthenaWorkGroup}"
+          - Effect: Allow
+            Action:
+              - glue:GetDatabase
+              - glue:GetTable
+              - glue:GetTables
+              - glue:GetPartition
+              - glue:GetPartitions
+            Resource:
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog"
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${LakeDatabase}"
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${LakeDatabase}/*"
+
+  # ---------------------------------------------------------------- alerting
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-dlq-not-empty"
+      AlarmDescription: A file or message could not be processed. See error_reason on the DLQ message.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+Outputs:
+  LakeBucketName:
+    Value: !Ref LakeBucket
+  IngestQueueUrl:
+    Value: !Ref IngestQueue
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue
+  ProcessorFunctionName:
+    Value: !Ref ProcessorFunction
+  ProcessorLogGroupName:
+    Value: !Ref ProcessorLogGroup
+  DatabaseName:
+    Value: !Ref LakeDatabase
+  WorkGroupName:
+    Value: !Ref AthenaWorkGroup
+  UploaderPolicyArn:
+    Value: !Ref UploaderPolicy
+  AnalystPolicyArn:
+    Value: !Ref AnalystPolicy
